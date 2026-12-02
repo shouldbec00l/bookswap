@@ -26,7 +26,12 @@ COPY --from=build /app/dist /usr/share/nginx/html
 # Версії пакетів не закріплюємо навмисно: потрібна найсвіжіша з виправленнями (див. ADR-0004).
 # sed прибирає CRLF, якщо скрипт потрапив у репозиторій з Windows.
 # hadolint ignore=DL3018
-RUN apk upgrade --no-cache \
+# Перезбірка шару при нових CVE: змініть значення ARG (скидає кеш apk upgrade у CI).
+ARG APK_REFRESH=2026-12-02
+# hadolint ignore=DL3018
+RUN echo "apk refresh: ${APK_REFRESH}" \
+ && apk update \
+ && apk upgrade --no-cache \
  && apk add --no-cache nginx gettext-envsubst \
  && sed -i 's/\r$//' /docker-entrypoint.sh \
  && chmod 755 /docker-entrypoint.sh \
