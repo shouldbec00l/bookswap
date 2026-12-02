@@ -172,3 +172,121 @@ jobs:
             echo "${{ steps.meta.outputs.tags }}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------- Deploy stage (Continuous Deployment, Лаб. 5) ----------
+  # Лише для push у main (не PR і не теги): будь-який коміт, що пройшов усі quality gates,
+  # автоматично потрапляє на сервер. Секрети беруться з GitHub Environment "production".
+  deploy:
+    name: Deploy to production
+    needs: [build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production       # секрети/вимоги до схвалення задаються в Settings -> Environments
+    permissions:
+      contents: read
+      packages: read              # сервер тягне образи з GHCR токеном цього запуску
+    concurrency:
+      group: deploy-production    # одночасно лише один деплой, без скасування запущеного
+      cancel-in-progress: false
+    env:
+      DEPLOY_DIR: /opt/bookswap
+      SSH_OPTS: -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/runner/.ssh/known_hosts -o ServerAliveInterval=30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag образів (збігається з type=sha,format=short з кроку build)
+        run: echo "IMAGE_TAG=sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Налаштувати SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          echo "SSH_OPTS=$SSH_OPTS -i /home/runner/.ssh/id_deploy" >> "$GITHUB_ENV"
+
+      - name: Сформувати .env із секретів (лише на runner, права 600)
+        env:
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          umask 077
+          cat > .env.production <<EOF
+          FRONTEND_PORT=80
+          DB_USER=${DB_USER}
+          DB_PASSWORD=${DB_PASSWORD}
+          DB_NAME=${DB_NAME}
+          JWT_SECRET=${JWT_SECRET}
+          S3_ACCESS_KEY=${S3_ACCESS_KEY}
+          S3_SECRET_KEY=${S3_SECRET_KEY}
+          GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
+          TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+          TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+          EOF
+
+      - name: Передати конфігурацію на сервер
+        env:
+          TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+        run: |
+          # shellcheck disable=SC2086
+          ssh $SSH_OPTS "$TARGET" "mkdir -p $DEPLOY_DIR"
+          tar czf - docker-compose.yml docker-compose.monitoring.yml monitoring db scripts/deploy.sh \
+            | ssh $SSH_OPTS "$TARGET" "tar xzf - -C $DEPLOY_DIR && chmod +x $DEPLOY_DIR/scripts/deploy.sh"
+          scp $SSH_OPTS .env.production "$TARGET:$DEPLOY_DIR/.env"
+          ssh $SSH_OPTS "$TARGET" "chmod 600 $DEPLOY_DIR/.env"
+          rm -f .env.production
+
+      - name: Login у GHCR на сервері
+        env:
+          TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" \
+            | ssh $SSH_OPTS "$TARGET" "docker login ghcr.io -u ${{ github.actor }} --password-stdin"
+
+      - name: Деплой (docker compose pull && up -d)
+        env:
+          TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+        run: ssh $SSH_OPTS "$TARGET" "$DEPLOY_DIR/scripts/deploy.sh $IMAGE_TAG"
+
+      - name: Smoke test (HTTP 200 OK)
+        run: bash scripts/smoke-test.sh "http://${{ secrets.DEPLOY_HOST }}"
+
+      - name: Зафіксувати успішний реліз (для майбутніх відкатів)
+        env:
+          TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+        run: ssh $SSH_OPTS "$TARGET" "cd $DEPLOY_DIR && mv -f .last_good_tag.candidate .last_good_tag"
+
+      # Якщо будь-який крок після передачі конфігурації впав — автоматичний відкат і червоний пайплайн
+      - name: Відкат до попереднього релізу
+        if: failure()
+        env:
+          TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+        run: |
+          echo "::error::Реліз $IMAGE_TAG не пройшов перевірку — виконується відкат"
+          ssh $SSH_OPTS "$TARGET" "$DEPLOY_DIR/scripts/deploy.sh --rollback" || echo "::error::Відкат неможливий (перший деплой?)"
+
+      - name: Прибрати облікові дані
+        if: always()
+        env:
+          TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+        run: |
+          ssh $SSH_OPTS "$TARGET" "docker logout ghcr.io" || true
+          rm -f ~/.ssh/id_deploy .env.production
+
+      - name: Підсумок релізу
+        if: always()
+        run: |
+          {
+            echo "### Deploy"
+            echo "Тег: \`$IMAGE_TAG\` -> ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"

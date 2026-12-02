@@ -5,6 +5,14 @@ import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
 import { S3Client, HeadBucketCommand, CreateBucketCommand } from '@aws-sdk/client-s3';
 import config from './config.js';
+import {
+  metricsMiddleware,
+  renderMetrics,
+  CONTENT_TYPE,
+  cacheHits,
+  cacheMisses,
+  authFailures,
+} from './metrics.js';
 
 const pool = new pg.Pool({
   host: config.db.host,
@@ -76,6 +84,13 @@ async function ensureBucket() {
 
 const app = express();
 app.use(express.json());
+app.use(metricsMiddleware);
+
+// Prometheus scrape-ендпоінт. Nginx проксіює лише /api/, тому ззовні /metrics недоступний:
+// його бачить тільки Prometheus усередині Docker-мережі.
+app.get('/metrics', (_req, res) => {
+  res.set('Content-Type', CONTENT_TYPE).send(renderMetrics());
+});
 
 // Liveness: процес живий
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
@@ -114,6 +129,7 @@ app.post('/api/auth/login', async (req, res) => {
   const { rows } = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
   const user = rows[0];
   if (!user || !verifyPassword(password || '', user.password_hash)) {
+    authFailures.inc();
     return res.status(401).json({ error: 'Невірний email або пароль' });
   }
   const token = jwt.sign({ sub: user.id, email: user.email }, config.jwtSecret, {
@@ -129,6 +145,7 @@ app.get('/api/books', async (req, res) => {
   try {
     const cached = await redis.get(cacheKey);
     if (cached) {
+      cacheHits.inc();
       res.set('X-Cache', 'HIT');
       return res.json(JSON.parse(cached));
     }
@@ -141,6 +158,7 @@ app.get('/api/books', async (req, res) => {
             WHERE u.city = $1 ORDER BY b.id DESC LIMIT 100`;
     const { rows } = await pool.query(query, city === 'all' ? [] : [city]);
     await redis.set(cacheKey, JSON.stringify(rows), 'EX', config.catalogCacheTtl);
+    cacheMisses.inc();
     res.set('X-Cache', 'MISS');
     res.json(rows);
   } catch (err) {

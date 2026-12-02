@@ -1,5 +1,13 @@
 name: bookswap
 
+# Ротація логів Docker (json-file): кожен контейнер зберігає максимум 3 x 10 МБ,
+# тому логи не переповнять диск сервера. Ці ж файли читає Promtail.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # ---------- Frontend: nginx зі статикою + реверс-проксі на /api ----------
   frontend:
@@ -16,6 +24,7 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    logging: *default-logging
     restart: unless-stopped
 
   # ---------- Backend API ----------
@@ -49,6 +58,7 @@ services:
         condition: service_healthy
       minio:
         condition: service_started
+    logging: *default-logging
     restart: unless-stopped
 
   # ---------- PostgreSQL: лише в backend-net ----------
@@ -69,6 +79,7 @@ services:
       timeout: 3s
       retries: 10
       start_period: 10s
+    logging: *default-logging
     restart: unless-stopped
 
   # ---------- Redis (кеш каталогу): лише в backend-net ----------
@@ -84,6 +95,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    logging: *default-logging
     restart: unless-stopped
 
   # ---------- MinIO (локальна заміна S3 для обкладинок): лише в backend-net ----------
@@ -100,6 +112,7 @@ services:
       - miniodata:/data
     networks:
       - backend-net
+    logging: *default-logging
     restart: unless-stopped
 
 networks:
