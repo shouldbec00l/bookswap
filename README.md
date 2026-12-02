@@ -637,3 +637,61 @@ ssh ubuntu@$(terraform -chdir=../terraform output -raw public_ip) \
 ```bash
 nc -zv -w 3 <IP> 5432; nc -zv -w 3 <IP> 6379; nc -zv -w 3 <IP> 9000
 ```
+
+
+--------------------------------------------------------------------------------------------
+# Лабораторна робота 5: Безперервне розгортання (CD) та спостережуваність
+
+## Що додано
+| Компонент | Файли |
+|---|---|
+| CD-етап `deploy` (після `build`, лише `push` у `main`) | `.github/workflows/ci.yml`, `scripts/deploy.sh`, `scripts/smoke-test.sh` |
+| Метрики застосунку `/metrics` (RED) | `backend/src/metrics.js`, `backend/test/metrics.test.js` |
+| Prometheus, Node Exporter, cAdvisor, Alertmanager, Loki, Promtail, Grafana | `docker-compose.monitoring.yml`, `monitoring/` |
+| Дашборд (USE + RED + SLO + логи), правила алертів | `monitoring/grafana/dashboards/`, `monitoring/prometheus/rules/alerts.yml` |
+| Ротація логів Docker (`max-size: 10m`, `max-file: 3`) | `docker-compose.yml`, `docker-compose.monitoring.yml` |
+| Навантаження та симуляція збою | `loadtest/k6-catalog.js`, `scripts/chaos-test.sh` |
+| ADR і шаблон верифікації НФВ | `docs/adr/0006-*.md`, `docs/lab5-nfr-verification.md` |
+
+## 1. Одноразове налаштування CD
+1. Сервер із Лаб. 4 (`terraform apply` + `ansible-playbook`). Окремий deploy-ключ:
+   `ssh-keygen -t ed25519 -f deploy_key -N ""`, публічну частину додайте в `~/.ssh/authorized_keys` на сервері.
+2. `ssh-keyscan -t ed25519 <IP>` — вивід піде в секрет `DEPLOY_KNOWN_HOSTS`.
+3. GitHub → Settings → **Environments → production** (можна ввімкнути Required reviewers = Continuous *Delivery*).
+   Додайте **Secrets**:
+
+| Secret | Значення |
+|---|---|
+| `DEPLOY_HOST`, `DEPLOY_USER` | Elastic IP та `ubuntu` |
+| `DEPLOY_SSH_KEY` | вміст `deploy_key` (приватний) |
+| `DEPLOY_KNOWN_HOSTS` | вивід `ssh-keyscan` |
+| `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `JWT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` | як у `.env.example`, але надійні (без пробілів і `#`) |
+| `GRAFANA_ADMIN_PASSWORD` | пароль адміна Grafana |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | бот від @BotFather; chat_id з `getUpdates` |
+
+4. Пакети GHCR (`.../backend`, `.../frontend`) мають бути прив'язані до репозиторію, щоб `GITHUB_TOKEN` міг їх читати.
+5. `git push` у `main` → CI → build → **deploy → smoke test**. Збій на будь-якому кроці = автоматичний відкат + червоний пайплайн.
+
+## 2. Локальний запуск стеку
+```bash
+cp .env.example .env            # задайте паролі, за бажанням TELEGRAM_*
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d --build
+```
+Grafana — http://localhost:3000 (admin / `GRAFANA_ADMIN_PASSWORD`), Prometheus — http://localhost:9090,
+Alertmanager — http://localhost:9093. Дашборд `BookSwap — Overview` з'являється автоматично (provisioning).
+На сервері ці порти доступні лише через SSH-тунель (див. `docs/lab5-nfr-verification.md`).
+
+Додатково можна імпортувати готові дашборди: Grafana → Dashboards → Import → ID **1860** (Node Exporter Full)
+та **14282** (cAdvisor), датасорс Prometheus.
+
+## 3. Перевірка вимог
+```bash
+curl -s localhost:8080/api/books >/dev/null; docker compose exec backend node -e "fetch('http://127.0.0.1:3000/metrics').then(r=>r.text()).then(t=>console.log(t.split('\n').slice(0,12).join('\n')))"
+# Prometheus → Status → Targets: усі 6 цілей UP
+# Симуляція збою → алерт у Telegram:
+scripts/chaos-test.sh backend
+```
+Повний сценарій навантаження, збою та таблиці для звіту: [`docs/lab5-nfr-verification.md`](docs/lab5-nfr-verification.md).
+
+## ADR
+[`docs/adr/0006-deployment-strategy-and-observability-stack.md`](docs/adr/0006-deployment-strategy-and-observability-stack.md)

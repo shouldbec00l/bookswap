@@ -1,0 +1,131 @@
+groups:
+  # ---------- Recording rules: SLI ----------
+  - name: bookswap-sli
+    interval: 15s
+    rules:
+      # SLI доступності: частка запитів без 5xx (NFR-03, SLO 99,5 %)
+      - record: sli:http_requests:error_ratio_rate5m
+        expr: |
+          sum(rate(bookswap_http_requests_total{status=~"5.."}[5m]))
+            /
+          clamp_min(sum(rate(bookswap_http_requests_total[5m])), 1e-9)
+      - record: sli:http_requests:error_ratio_rate1h
+        expr: |
+          sum(rate(bookswap_http_requests_total{status=~"5.."}[1h]))
+            /
+          clamp_min(sum(rate(bookswap_http_requests_total[1h])), 1e-9)
+      # SLI затримки (NFR-02): p95 каталогу
+      - record: sli:http_request_duration_seconds:p95_rate5m
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(bookswap_http_request_duration_seconds_bucket{route="/api/books"}[5m])))
+
+  # ---------- Alert rules ----------
+  - name: bookswap-alerts
+    rules:
+      - alert: BackendDown
+        expr: up{job="backend"} == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "Backend недоступний для Prometheus"
+          description: "Ціль {{ $labels.instance }} не відповідає на /metrics понад 30 с."
+
+      - alert: ContainerDown_backend
+        expr: absent_over_time(container_last_seen{container_label_com_docker_compose_service="backend"}[1m])
+        for: 30s
+        labels: {severity: critical, service: backend}
+        annotations:
+          summary: "Контейнер backend зник / зупинений"
+          description: "cAdvisor більше не бачить контейнер сервісу backend понад 1 хвилину."
+
+      - alert: ContainerDown_frontend
+        expr: absent_over_time(container_last_seen{container_label_com_docker_compose_service="frontend"}[1m])
+        for: 30s
+        labels: {severity: critical, service: frontend}
+        annotations:
+          summary: "Контейнер frontend зник / зупинений"
+          description: "cAdvisor більше не бачить контейнер сервісу frontend понад 1 хвилину."
+
+      - alert: ContainerDown_db
+        expr: absent_over_time(container_last_seen{container_label_com_docker_compose_service="db"}[1m])
+        for: 30s
+        labels: {severity: critical, service: db}
+        annotations:
+          summary: "Контейнер db зник / зупинений"
+          description: "cAdvisor більше не бачить контейнер сервісу db понад 1 хвилину."
+
+      - alert: ContainerDown_redis
+        expr: absent_over_time(container_last_seen{container_label_com_docker_compose_service="redis"}[1m])
+        for: 30s
+        labels: {severity: critical, service: redis}
+        annotations:
+          summary: "Контейнер redis зник / зупинений"
+          description: "cAdvisor більше не бачить контейнер сервісу redis понад 1 хвилину."
+
+      - alert: ContainerDown_minio
+        expr: absent_over_time(container_last_seen{container_label_com_docker_compose_service="minio"}[1m])
+        for: 30s
+        labels: {severity: critical, service: minio}
+        annotations:
+          summary: "Контейнер minio зник / зупинений"
+          description: "cAdvisor більше не бачить контейнер сервісу minio понад 1 хвилину."
+
+      # Спеціально з тексту завдання: CPU > 85 % протягом 2 хвилин
+      - alert: HostHighCPU
+        expr: 100 - avg(rate(node_cpu_seconds_total{mode="idle"}[1m])) * 100 > 85
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "CPU хоста > 85 %"
+          description: "Завантаження CPU {{ $value | printf \"%.0f\" }} % протягом 2 хвилин."
+
+      - alert: HostHighMemory
+        expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 90
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "RAM хоста > 90 %"
+          description: "Використано {{ $value | printf \"%.0f\" }} % пам'яті (VM t3.micro має лише 1 ГБ)."
+
+      - alert: HostDiskAlmostFull
+        expr: |
+          100 - node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|overlay"}
+                / node_filesystem_size_bytes{mountpoint="/",fstype!~"tmpfs|overlay"} * 100 > 85
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Диск хоста заповнений > 85 %"
+          description: "Кореневий розділ заповнений на {{ $value | printf \"%.0f\" }} %."
+
+      # Помилки HTTP 5xx понад 5 % (за наявності трафіку)
+      - alert: HighHttp5xxRate
+        expr: |
+          sli:http_requests:error_ratio_rate5m > 0.05
+          and sum(rate(bookswap_http_requests_total[5m])) > 0.05
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Частка HTTP 5xx > 5 %"
+          description: "Поточна частка помилок: {{ $value | humanizePercentage }}."
+
+      # Швидке вигоряння error budget для SLO 99,5 % (бюджет 0,5 %): burn rate 14.4
+      # у двох вікнах одночасно (5 хв і 1 год) — стандартний підхід Google SRE.
+      - alert: SLOErrorBudgetFastBurn
+        expr: |
+          sli:http_requests:error_ratio_rate5m > (14.4 * 0.005)
+          and sli:http_requests:error_ratio_rate1h > (14.4 * 0.005)
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "SLO доступності 99,5 % під загрозою"
+          description: "Бюджет помилок вигорає у 14.4 разів швидше за норму (5xx: {{ $value | humanizePercentage }})."
+
+      # NFR-02: p95 каталогу <= 300 мс
+      - alert: CatalogLatencySLOBreach
+        expr: sli:http_request_duration_seconds:p95_rate5m > 0.3
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 затримки /api/books > 300 мс"
+          description: "Поточний p95: {{ $value | humanizeDuration }}."
