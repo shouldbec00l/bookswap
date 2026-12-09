@@ -16,7 +16,7 @@ RUN npm run build
 # Чому не nginxinc/nginx-unprivileged: у листопаді 2026 в nginx виправили критичні CVE
 # (1.30.7 / 1.31.9), а офіційні образи nginxinc ще містили 1.30.6 / 1.31.7. Пакет nginx
 # в Alpine 3.24 уже оновлений, тому збираємо runtime на ньому. Користувач nginx, порт 8080.
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 
 COPY nginx/nginx.conf /etc/nginx/nginx.conf
 COPY nginx/default.conf.template /etc/nginx/templates/default.conf.template
